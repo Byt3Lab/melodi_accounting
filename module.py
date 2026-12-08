@@ -1,315 +1,226 @@
+from __future__ import annotations
+
+from typing import Any
+
 from core.module import ApplicationModule, Permission
-from modules.melodi_accounting.services.accounting_service import AccountingService
-from modules.melodi_accounting.controllers.web import AccountingWebController
+from modules.melodi_accounting.config import AccountingTables
 from modules.melodi_accounting.controllers.api import AccountingAPIController
+from modules.melodi_accounting.controllers.web import AccountingWebController
+from modules.melodi_accounting.services import AccountingService
 
 
-class MelodiAccountingModule(ApplicationModule):
+class AccountingModule(ApplicationModule):
+    """Module de base autonome de comptabilité générale en partie double."""
 
-    def _get_permissions(self):
+    def __init__(self) -> None:
+        super().__init__(name="melodi_accounting", router_name="melodi_accounting")
+        self.accounting_service: AccountingService | None = None
+
+    def _get_permissions(self) -> list[Permission]:
         return [
-            Permission(self, "accounting:read", "Consulter le plan comptable, les pièces et les rapports financiers"),
-            Permission(self, "accounting:write", "Gérer le plan comptable, créer des comptes et configurer les OpCodes"),
-            Permission(self, "accounting:post", "Saisir et valider les pièces comptables"),
+            Permission(self, "accounting:read", description="Consulter le plan comptable, journaux, écritures et balance"),
+            Permission(self, "accounting:write", description="Créer des comptes, saisir, valider et contrepasser des écritures"),
         ]
 
-    async def run_dev_migrations(self):
-        """Création automatique des tables et initialisation des référentiels par défaut."""
-        from modules.melodi_accounting.models.accounting import (
-            ChartOfAccountsModel,
-            ZoneModel,
-            AccountClassModel,
+    async def run_dev_migrations(self) -> None:
+        from modules.melodi_accounting.models import (
+            AccountingJournalModel,
             AccountModel,
+            JournalEntryLineModel,
             JournalEntryModel,
-            JournalItemModel,
-            OperationCodeModel,
-            AccountingRuleModel,
-            FiscalYearModel,
-            AccountingQueueModel,
-            AccountingEventRegistryModel,
         )
 
-        await self.app.db.create_all([
-            ChartOfAccountsModel,
-            ZoneModel,
-            AccountClassModel,
-            AccountModel,
-            FiscalYearModel,
-            JournalEntryModel,
-            JournalItemModel,
-            OperationCodeModel,
-            AccountingRuleModel,
-            AccountingQueueModel,
-            AccountingEventRegistryModel,
-        ])
+        await self.app.db.create_all([AccountModel, AccountingJournalModel, JournalEntryModel, JournalEntryLineModel])
 
-        from sqlalchemy import text
-        from base.config import BaseTables
-        from modules.melodi_accounting.config import AccountingTables
-        async with self.app.db.get_session() as session:
-            try:
-                await session.execute(text(f"ALTER TABLE {BaseTables.GEO_COUNTRIES} ADD COLUMN IF NOT EXISTS zone_code VARCHAR(10);"))
-                await session.execute(text(f"ALTER TABLE {AccountingTables.CHART_OF_ACCOUNTS} DROP COLUMN IF EXISTS is_headquarters;"))
-                await session.commit()
-            except Exception as e:
-                print(f"Error running dev migrations for melodi_accounting:", e)
+    def _register_actions(self) -> None:
+        self.add_action("accounting.accounts.list", self.action_list_accounts)
+        self.add_action("accounting.account.save", self.action_create_account)
+        self.add_action("accounting.journals.list", self.action_list_journals)
+        self.add_action("accounting.journal.save", self.action_create_journal)
+        self.add_action("accounting.entries.list", self.action_list_entries)
+        self.add_action("accounting.entry.create", self.action_create_entry)
+        self.add_action("accounting.entry.post", self.action_post_entry)
+        self.add_action("accounting.entry.reverse", self.action_reverse_entry)
+        self.add_action("accounting.trial_balance", self.action_trial_balance)
+        self.add_action("accounting.stats", self.action_stats)
+        self.add_action("accounting.seed", self.action_seed)
 
-            await AccountingService.seed_default_charts(session)
+    def _register_routes(self) -> None:
+        for router in (self.api_router, self.api_admin_router):
+            router.add_route("/stats", AccountingAPIController.stats, methods=["GET"])
+            router.add_route("/accounts", AccountingAPIController.list_accounts, methods=["GET"])
+            router.add_route("/accounts", AccountingAPIController.create_account, methods=["POST"])
+            router.add_route("/accounts/<account_id>", AccountingAPIController.delete_account, methods=["DELETE"])
 
-    async def load(self):
-        """Initialisation et démarrage du module comptable."""
+            router.add_route("/journals", AccountingAPIController.list_journals, methods=["GET"])
+            router.add_route("/journals", AccountingAPIController.create_journal, methods=["POST"])
+            router.add_route("/journals/<journal_id>", AccountingAPIController.delete_journal, methods=["DELETE"])
+
+            router.add_route("/entries", AccountingAPIController.list_entries, methods=["GET"])
+            router.add_route("/entries", AccountingAPIController.create_entry, methods=["POST"])
+            router.add_route("/entries/post", AccountingAPIController.post_entry, methods=["POST"])
+            router.add_route("/entries/reverse", AccountingAPIController.reverse_entry, methods=["POST"])
+            router.add_route("/entries/<entry_id>", AccountingAPIController.delete_entry, methods=["DELETE"])
+
+            router.add_route("/trial-balance", AccountingAPIController.trial_balance, methods=["GET"])
+            router.add_route("/seed", AccountingAPIController.seed_defaults, methods=["POST"])
+
+        self.admin_router.add_route("", AccountingWebController.index, methods=["GET"])
+        self.admin_router.add_route("/", AccountingWebController.index, methods=["GET"])
+
+    def _register_navigation(self) -> None:
+        perm_read = "melodi_accounting.accounting:read"
+        self.register_navigation(
+            id="melodi_accounting_root",
+            label="Comptabilité",
+            icon="name=menu_book&fill=white",
+            url="/admin/melodi_accounting/#/entries",
+            priority=48,
+            required_permission=perm_read,
+            children=[
+                {
+                    "id": "melodi_accounting_entries",
+                    "label": "Écritures",
+                    "icon": "name=receipt_long&fill=white",
+                    "url": "/admin/melodi_accounting/#/entries",
+                    "required_permission": perm_read,
+                },
+                {
+                    "id": "melodi_accounting_accounts",
+                    "label": "Plan comptable",
+                    "icon": "name=account_tree&fill=white",
+                    "url": "/admin/melodi_accounting/#/accounts",
+                    "required_permission": perm_read,
+                },
+                {
+                    "id": "melodi_accounting_journals",
+                    "label": "Journaux",
+                    "icon": "name=book&fill=white",
+                    "url": "/admin/melodi_accounting/#/journals",
+                    "required_permission": perm_read,
+                },
+                {
+                    "id": "melodi_accounting_balance",
+                    "label": "Balance générale",
+                    "icon": "name=balance&fill=white",
+                    "url": "/admin/melodi_accounting/#/balance",
+                    "required_permission": perm_read,
+                },
+            ],
+        )
+
+    async def _integrate_with_branches(self) -> None:
+        await self.register_virtual_fk(
+            target_module="melodi_branches",
+            hook_name="branch.before_delete",
+            source_table=AccountingTables.ENTRIES,
+            source_column="branch_id",
+            target_table="ml_melodi_branches_branches",
+            target_column="id",
+            on_delete="SET_NULL",
+            description="Détache branch_id sur les écritures comptables si l'agence est supprimée.",
+        )
+
+    async def _integrate_with_invoicing(self) -> None:
+        await self.register_virtual_fk(
+            target_module="melodi_invoicing",
+            hook_name="invoice.before_delete",
+            source_table=AccountingTables.ENTRIES,
+            source_column="invoice_id",
+            target_table="ml_inv_invoices",
+            target_column="id",
+            on_delete="SET_NULL",
+            description="Détache invoice_id sur les écritures comptables si la facture brouillon est supprimée.",
+        )
+
+    async def _integrate_with_payment(self) -> None:
+        await self.register_virtual_fk(
+            target_module="melodi_payment",
+            hook_name="payment.before_delete",
+            source_table=AccountingTables.ENTRIES,
+            source_column="payment_id",
+            target_table="ml_payment_payments",
+            target_column="id",
+            on_delete="SET_NULL",
+            description="Détache payment_id sur les écritures comptables si le paiement est supprimé.",
+        )
+
+    async def load(self) -> None:
         self.permissions = self._get_permissions()
+        self.accounting_service = AccountingService(self)
 
-        # Initialisation de la BDD et des données par défaut en mode debug
-        if self.app.server.app.debug:
+        if getattr(getattr(self.app, "server", None), "app", None) and self.app.server.app.debug:
             await self.run_dev_migrations()
 
-        # Restauration des abonnements aux événements enregistrés
-        await self._restore_registered_event_listeners()
-
-        # Enregistrement des routes Administration Web
-        self.admin_router.add_route("", AccountingWebController.admin_dashboard, methods=["GET"])
-        self.admin_router.add_route("/", AccountingWebController.admin_dashboard, methods=["GET"])
-        self.admin_router.add_route("/charts", AccountingWebController.admin_charts, methods=["GET", "POST"])
-        self.admin_router.add_route("/classes", AccountingWebController.admin_classes, methods=["GET", "POST"])
-        self.admin_router.add_route("/accounts", AccountingWebController.admin_accounts, methods=["GET", "POST"])
-        self.admin_router.add_route("/accounts/create", AccountingWebController.admin_create_account, methods=["GET", "POST"])
-        self.admin_router.add_route("/mapping_hq", AccountingWebController.admin_mapping_hq, methods=["GET", "POST"])
-        self.admin_router.add_route("/entries", AccountingWebController.admin_entries, methods=["GET", "POST"])
-        self.admin_router.add_route("/entries/create", AccountingWebController.admin_create_entry, methods=["GET", "POST"])
-        self.admin_router.add_route("/grand_livre", AccountingWebController.admin_grand_livre, methods=["GET"])
-        self.admin_router.add_route("/fiscal_years", AccountingWebController.admin_fiscal_years, methods=["GET", "POST"])
-        self.admin_router.add_route("/opcodes", AccountingWebController.admin_opcodes, methods=["GET", "POST"])
-        self.admin_router.add_route("/queue", AccountingWebController.admin_queue, methods=["GET", "POST"])
-        self.admin_router.add_route("/balance", AccountingWebController.admin_balance, methods=["GET"])
-        self.admin_router.add_route("/consolidation", AccountingWebController.admin_consolidation, methods=["GET"])
-
-        # Enregistrement des routes API JSON
-        self.api_router.add_route("/accounts", AccountingAPIController.get_accounts, methods=["GET"])
-        self.api_router.add_route("/opcodes/post", AccountingAPIController.post_opcode, methods=["POST"])
-        self.api_router.add_route("/balance", AccountingAPIController.get_balance, methods=["GET"])
-        self.api_router.add_route("/queue", AccountingAPIController.get_queue, methods=["GET"])
-        self.api_router.add_route("/queue/retry", AccountingAPIController.retry_queue, methods=["POST"])
-        self.api_router.add_route("/events/register", AccountingAPIController.register_event, methods=["POST"])
-
-        # Enregistrement des actions inter-modules
         self._register_actions()
+        self._register_routes()
+        self._register_navigation()
 
-        # Enregistrement de la navigation dans le menu admin
-        self.register_navigation(
-            id="accounting_root",
-            label="Comptabilité",
-            icon="name=account_balance&fill=white",
-            url="/admin/melodi_accounting",
-            priority=70,
-            children=[
-                {"label": "Tableau de Bord", "icon": "name=dashboard&fill=white", "url": "/admin/melodi_accounting"},
-                {"label": "Classes de Comptes", "icon": "name=folder_open&fill=white", "url": "/admin/melodi_accounting/classes"},
-                {"label": "Plan de Comptes", "icon": "name=format_list_bulleted&fill=white", "url": "/admin/melodi_accounting/accounts"},
-                {"label": "Mapping Siège", "icon": "name=alt_route&fill=white", "url": "/admin/melodi_accounting/mapping_hq"},
-                {"label": "Exercices Fiscaux", "icon": "name=event&fill=white", "url": "/admin/melodi_accounting/fiscal_years"},
-                {"label": "Pièces Comptables", "icon": "name=menu_book&fill=white", "url": "/admin/melodi_accounting/entries"},
-                {"label": "Saisie de Pièce", "icon": "name=add_circle&fill=white", "url": "/admin/melodi_accounting/entries/create"},
-                {"label": "Grand Livre", "icon": "name=book&fill=white", "url": "/admin/melodi_accounting/grand_livre"},
-                {"label": "OpCodes & Règles", "icon": "name=tune&fill=white", "url": "/admin/melodi_accounting/opcodes"},
-                {"label": "File d'Attente", "icon": "name=hourglass_empty&fill=white", "url": "/admin/melodi_accounting/queue"},
-                {"label": "Balance Générale", "icon": "name=bar_chart&fill=white", "url": "/admin/melodi_accounting/balance"},
-                {"label": "Consolidation Siège", "icon": "name=domain&fill=white", "url": "/admin/melodi_accounting/consolidation"},
-                {"label": "Plans & Zones", "icon": "name=map&fill=white", "url": "/admin/melodi_accounting/charts"},
-            ]
+        await self.integration_with_module("melodi_branches", self._integrate_with_branches)
+        await self.integration_with_module("melodi_invoicing", self._integrate_with_invoicing)
+        await self.integration_with_module("melodi_payment", self._integrate_with_payment)
+
+    # ─── Handlers d'Actions Inter-Modules ──────────────────────────────────────
+
+    async def action_list_accounts(self, payload: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.list_accounts(account_type=p.get("account_type"))
+
+    async def action_create_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.accounting_service is not None
+        return await self.accounting_service.create_account(payload or {})
+
+    async def action_list_journals(self, payload: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        assert self.accounting_service is not None
+        return await self.accounting_service.list_journals()
+
+    async def action_create_journal(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.accounting_service is not None
+        return await self.accounting_service.create_journal(payload or {})
+
+    async def action_list_entries(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.list_entries(
+            search=p.get("search"),
+            journal_id=p.get("journal_id"),
+            status=p.get("status"),
+            source_module=p.get("source_module"),
+            limit=p.get("limit"),
+            offset=p.get("offset"),
         )
 
-    async def _restore_registered_event_listeners(self):
-        """Recharge tous les événements inscrits en BDD par les modules tiers et s'y abonne."""
-        async with self.app.db.get_session() as session:
-            try:
-                events = await AccountingService.get_registered_accounting_events(session)
-                for ev in events:
-                    self._subscribe_to_external_event(ev.origin_module, ev.event_name, ev.opcode)
-            except Exception as e:
-                print(f"Error restoring accounting event listeners: {e}")
+    async def action_create_entry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.accounting_service is not None
+        return await self.accounting_service.create_entry(payload or {})
 
-    def _subscribe_to_external_event(self, origin_module: str, event_name: str, opcode: str):
-        """Souscrit aux événements publiés par d'autres modules."""
-        async def _event_handler(payload):
-            await self._handle_incoming_accounting_event(origin_module, event_name, opcode, payload)
+    async def action_post_entry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.post_entry(str(p.get("entry_id") or p.get("id") or ""))
 
-        self.app.hook_manager.event_listener.add(origin_module, event_name, _event_handler)
+    async def action_reverse_entry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.reverse_entry(
+            str(p.get("entry_id") or p.get("id") or ""),
+            reason=str(p.get("reason") or "Contrepassation"),
+        )
 
-    async def _handle_incoming_accounting_event(self, origin_module: str, event_name: str, opcode: str, payload: dict):
-        """Intercepte un événement déclenché par un module tiers, le met en file d'attente et lance le traitement."""
-        data = payload if isinstance(payload, dict) else {"raw": payload}
-        actual_opcode = data.get("opcode") or opcode
-        agency_id = data.get("agency_id")
+    async def action_trial_balance(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.get_trial_balance(source_module=p.get("source_module"))
 
-        queue_id = None
-        async with self.app.db.get_session() as session:
-            try:
-                queue_item = await AccountingService.enqueue_accounting_operation(
-                    session=session,
-                    origin_module=origin_module,
-                    event_name=event_name,
-                    opcode=actual_opcode,
-                    payload=data,
-                    agency_id=agency_id
-                )
-                queue_id = queue_item.id
-            except Exception as e:
-                print(f"Error enqueuing accounting event from {origin_module}.{event_name}: {e}")
-                return
+    async def action_stats(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        assert self.accounting_service is not None
+        return await self.accounting_service.get_stats(source_module=p.get("source_module"))
 
-        if queue_id:
-            async with self.app.db.get_session() as session:
-                try:
-                    await AccountingService.process_queue_item(session, queue_id, module_instance=self)
-                except Exception as e:
-                    print(f"Error processing queue item #{queue_id}: {e}")
+    async def action_seed(self, payload: dict[str, Any] | None = None) -> dict[str, int]:
+        assert self.accounting_service is not None
+        return await self.accounting_service.seed_defaults()
 
 
-    def _register_actions(self):
-        """Enregistre les actions exposées aux autres modules pour l'automatisation comptable."""
-        self.add_action("register_opcode", self.action_register_opcode)
-        self.add_action("create_accounting_rule", self.action_create_accounting_rule)
-        self.add_action("post_operation_code", self.action_post_operation_code)
-        self.add_action("create_journal_entry", self.action_create_journal_entry)
-        self.add_action("get_account_balance", self.action_get_account_balance)
-        self.add_action("register_accounting_event", self.action_register_accounting_event)
-        self.add_action("retry_accounting_queue", self.action_retry_accounting_queue)
-        self.add_action("get_registered_accounting_events", self.action_get_registered_accounting_events)
-
-    # --- Handlers d'actions inter-modules ---
-
-    async def action_register_accounting_event(self, payload: dict) -> dict:
-        """Permet à un module tiers de déclarer les événements qu'il publie pour l'automatisation comptable."""
-        origin_module = payload.get("origin_module") or payload.get("module_owner")
-        event_name = payload.get("event_name")
-        opcode = payload.get("opcode")
-        description = payload.get("description", f"Événement {event_name} de {origin_module}")
-
-        if not origin_module or not event_name or not opcode:
-            return {"status": "error", "message": "Paramètres origin_module, event_name et opcode requis."}
-
-        async with self.app.db.get_session() as session:
-            try:
-                reg = await AccountingService.register_accounting_event(
-                    session=session,
-                    origin_module=origin_module,
-                    event_name=event_name,
-                    opcode=opcode,
-                    description=description
-                )
-                self._subscribe_to_external_event(origin_module, event_name, opcode)
-                return {"status": "success", "event_id": reg.id}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_retry_accounting_queue(self, payload: dict) -> dict:
-        queue_id = payload.get("queue_id")
-        async with self.app.db.get_session() as session:
-            try:
-                if queue_id:
-                    item = await AccountingService.retry_queue_item(session, int(queue_id), module_instance=self)
-                    return {"status": "success", "queue_id": item.id, "queue_status": item.status}
-                else:
-                    count = await AccountingService.retry_all_failed_queue(session, module_instance=self)
-                    return {"status": "success", "retried_count": count}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_get_registered_accounting_events(self, payload: dict) -> dict:
-        async with self.app.db.get_session() as session:
-            try:
-                events = await AccountingService.get_registered_accounting_events(session)
-                return {"status": "success", "events": [e.to_dict() for e in events]}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_register_opcode(self, payload: dict) -> dict:
-        """Permet à un module tiers de déclarer un nouveau code d'opération comptable."""
-        async with self.app.db.get_session() as session:
-            try:
-                op = await AccountingService.register_opcode(
-                    session=session,
-                    code=payload.get("code"),
-                    module_owner=payload.get("module_owner", "UNKNOWN"),
-                    description=payload.get("description", "")
-                )
-                return {"status": "success", "code": op.code}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_create_accounting_rule(self, payload: dict) -> dict:
-        """Crée une règle d'imputation comptable pour un OpCode et un plan donné (chart_id)."""
-        async with self.app.db.get_session() as session:
-            try:
-                rule = await AccountingService.create_accounting_rule(
-                    session=session,
-                    opcode=payload.get("opcode"),
-                    chart_id=payload.get("chart_id"),
-                    sens=payload.get("sens"),
-                    account_code=payload.get("account_code")
-                )
-                return {"status": "success", "rule_id": rule.id}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_post_operation_code(self, payload: dict) -> dict:
-        """Déclenche la comptabilisation automatique d'une opération émise par un module tiers."""
-        async with self.app.db.get_session() as session:
-            try:
-                entry = await AccountingService.post_opcode_operation(
-                    session=session,
-                    opcode=payload.get("opcode"),
-                    agency_id=payload.get("agency_id"),
-                    chart_id=payload.get("chart_id", "SYSCOHADA_2026"),
-                    amount=float(payload.get("amount", 0.0)),
-                    description=payload.get("description", f"Opération {payload.get('opcode')}"),
-                    journal_code=payload.get("journal_code", "VT"),
-                    local_currency=payload.get("local_currency", "XAF"),
-                    exchange_rate=float(payload.get("exchange_rate", 1.0)),
-                    label=payload.get("label")
-                )
-                return {
-                    "status": "success",
-                    "entry_number": entry.entry_number,
-                    "entry_id": entry.id
-                }
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_create_journal_entry(self, payload: dict) -> dict:
-        """Création manuelle ou programmée d'une pièce comptable équilibrée."""
-        async with self.app.db.get_session() as session:
-            try:
-                entry = await AccountingService.post_journal_entry(
-                    session=session,
-                    agency_id=payload.get("agency_id"),
-                    journal_code=payload.get("journal_code", "OD"),
-                    description=payload.get("description", "Écriture"),
-                    items=payload.get("items", []),
-                    entry_date=payload.get("entry_date")
-                )
-                return {
-                    "status": "success",
-                    "entry_number": entry.entry_number,
-                    "entry_id": entry.id
-                }
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-    async def action_get_account_balance(self, payload: dict) -> dict:
-        """Calcule et renvoie la balance des comptes."""
-        chart_id = payload.get("chart_id", "SYSCOHADA_2026")
-        async with self.app.db.get_session() as session:
-            try:
-                data = await AccountingService.get_trial_balance(session, chart_id=chart_id)
-                return {"status": "success", "chart_id": chart_id, "data": data}
-            except Exception as e:
-                return {"status": "error", "message": str(e)}
-
-
-module = MelodiAccountingModule(
-    name="melodi_accounting",
-    router_name="melodi_accounting"
-)
-
+module = AccountingModule()

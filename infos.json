@@ -1,6 +1,16 @@
 {
-    "version": "0.1.0",
-    "name": "melodi_accounting",
-    "title": "Comptabilité Générale Multi-Zone & Multi-Plan",
-    "description": "Module de comptabilité générale pour la gestion des plans comptables, comptes, pièces comptables, conversion multi-devises et automatisation par OpCodes."
+  "name": "MELODI Comptabilité",
+  "version": "2.0.0",
+  "description": "Module de base autonome de comptabilité générale en partie double (plan comptable, journaux, écritures, balance générale) avec traçabilité multi-modules.",
+  "author": "MELODI Core Team",
+  "category": "base_module",
+  "depends": ["base"],
+  "optional_integrations": [
+    "melodi_branches",
+    "melodi_invoicing",
+    "melodi_payment"
+  ],
+  "standalone": true,
+  "auto_install": false,
+  "installable": true
 }

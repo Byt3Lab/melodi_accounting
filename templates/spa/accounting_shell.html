@@ -1,0 +1,82 @@
+<link rel="stylesheet" href="{{ _url('static', {'module': 'melodi_accounting', 'path': 'spa/accounting/accounting.css'}) }}">
+
+<div id="melodi-accounting-app" class="acc-shell">
+  <div class="ds-card acc-skeleton-card">
+    <div class="ds-skeleton-line" style="width: 34%; height: 24px; margin-bottom: 12px;"></div>
+    <div class="ds-skeleton-line" style="width: 58%; height: 14px; margin-bottom: 20px;"></div>
+    <div class="row g-3 mb-3">
+      <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+      <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+      <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+      <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+    </div>
+    <div class="ds-skeleton-line" style="height: 220px;"></div>
+  </div>
+</div>
+
+<script type="application/json" id="melodi-accounting-i18n">{{ {
+  "title": t('melodi_accounting.title', 'Comptabilité Générale'),
+  "subtitle": t('melodi_accounting.subtitle', 'Plan comptable, journaux, écritures en partie double et balance générale'),
+  "tab_entries": t('melodi_accounting.tab_entries', 'Écritures'),
+  "tab_accounts": t('melodi_accounting.tab_accounts', 'Plan comptable'),
+  "tab_journals": t('melodi_accounting.tab_journals', 'Journaux'),
+  "tab_balance": t('melodi_accounting.tab_balance', 'Balance générale'),
+  "kpi_entries": t('melodi_accounting.kpi_entries', 'Écritures'),
+  "kpi_posted": t('melodi_accounting.kpi_posted', 'Validées'),
+  "kpi_draft": t('melodi_accounting.kpi_draft', 'Brouillons'),
+  "kpi_volume": t('melodi_accounting.kpi_volume', 'Volume validé'),
+  "btn_new_entry": t('melodi_accounting.btn_new_entry', 'Nouvelle écriture'),
+  "btn_new_account": t('melodi_accounting.btn_new_account', 'Nouveau compte'),
+  "btn_new_journal": t('melodi_accounting.btn_new_journal', 'Nouveau journal'),
+  "btn_seed": t('melodi_accounting.btn_seed', 'Plan SYSCOHADA / PCG'),
+  "btn_post": t('melodi_accounting.btn_post', 'Valider'),
+  "btn_reverse": t('melodi_accounting.btn_reverse', 'Contrepasser'),
+  "btn_delete": t('melodi_accounting.btn_delete', 'Supprimer'),
+  "btn_save": t('melodi_accounting.btn_save', 'Enregistrer'),
+  "btn_cancel": t('melodi_accounting.btn_cancel', 'Annuler'),
+  "btn_add_line": t('melodi_accounting.btn_add_line', 'Ajouter une ligne'),
+  "search_placeholder": t('melodi_accounting.search_placeholder', 'Rechercher référence, libellé...'),
+  "filter_all_journals": t('melodi_accounting.filter_all_journals', 'Tous les journaux'),
+  "filter_all_statuses": t('melodi_accounting.filter_all_statuses', 'Tous les statuts'),
+  "filter_all_sources": t('melodi_accounting.filter_all_sources', 'Toutes les origines'),
+  "status_draft": t('melodi_accounting.status_draft', 'Brouillon'),
+  "status_posted": t('melodi_accounting.status_posted', 'Validée'),
+  "status_reversed": t('melodi_accounting.status_reversed', 'Contrepassée'),
+  "col_reference": t('melodi_accounting.col_reference', 'Référence'),
+  "col_journal": t('melodi_accounting.col_journal', 'Journal'),
+  "col_label": t('melodi_accounting.col_label', 'Libellé'),
+  "col_debit": t('melodi_accounting.col_debit', 'Débit'),
+  "col_credit": t('melodi_accounting.col_credit', 'Crédit'),
+  "col_balance": t('melodi_accounting.col_balance', 'Solde'),
+  "col_status": t('melodi_accounting.col_status', 'Statut'),
+  "col_origin": t('melodi_accounting.col_origin', 'Origine'),
+  "col_actions": t('melodi_accounting.col_actions', 'Actions'),
+  "col_code": t('melodi_accounting.col_code', 'Code'),
+  "col_name": t('melodi_accounting.col_name', 'Intitulé'),
+  "col_type": t('melodi_accounting.col_type', 'Type'),
+  "empty_entries": t('melodi_accounting.empty_entries', 'Aucune écriture comptable enregistrée.'),
+  "empty_accounts": t('melodi_accounting.empty_accounts', 'Aucun compte configuré.'),
+  "empty_journals": t('melodi_accounting.empty_journals', 'Aucun journal configuré.'),
+  "empty_balance": t('melodi_accounting.empty_balance', 'Aucune écriture validée pour la balance.'),
+  "balance_ok": t('melodi_accounting.balance_ok', 'Balance équilibrée'),
+  "balance_ko": t('melodi_accounting.balance_ko', 'Balance déséquilibrée'),
+  "modal_entry_title": t('melodi_accounting.modal_entry_title', 'Saisir une écriture en partie double'),
+  "modal_account_title": t('melodi_accounting.modal_account_title', 'Nouveau compte comptable'),
+  "modal_journal_title": t('melodi_accounting.modal_journal_title', 'Nouveau journal comptable'),
+  "field_journal": t('melodi_accounting.field_journal', 'Journal'),
+  "field_label": t('melodi_accounting.field_label', 'Libellé'),
+  "field_account": t('melodi_accounting.field_account', 'Compte'),
+  "field_auto_post": t('melodi_accounting.field_auto_post', 'Valider immédiatement (auto-post)'),
+  "field_code": t('melodi_accounting.field_code', 'Code'),
+  "field_name": t('melodi_accounting.field_name', 'Intitulé'),
+  "field_type": t('melodi_accounting.field_type', 'Type'),
+  "confirm_delete": t('melodi_accounting.confirm_delete', 'Confirmer la suppression ?'),
+  "confirm_reverse": t('melodi_accounting.confirm_reverse', 'Contrepasser cette écriture validée ?'),
+  "saved_ok": t('melodi_accounting.saved_ok', 'Enregistré avec succès.'),
+  "posted_ok": t('melodi_accounting.posted_ok', 'Écriture validée.'),
+  "reversed_ok": t('melodi_accounting.reversed_ok', 'Écriture contrepassée.'),
+  "deleted_ok": t('melodi_accounting.deleted_ok', 'Supprimé avec succès.'),
+  "seeded_ok": t('melodi_accounting.seeded_ok', 'Plan comptable et journaux initialisés.')
+} | tojson }}</script>
+
+<script type="module" src="{{ _url('static', {'module': 'melodi_accounting', 'path': 'spa/accounting/app.js'}) }}"></script>

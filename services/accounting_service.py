@@ -1,857 +1,415 @@
-from datetime import date, datetime
-from decimal import Decimal
-from typing import List, Dict, Any, Optional
-from sqlalchemy import select, func, or_
-from sqlalchemy.ext.asyncio import AsyncSession
+from __future__ import annotations
 
-from modules.melodi_accounting.models.accounting import (
-    ChartOfAccountsModel,
-    ZoneModel,
-    AccountClassModel,
-    AccountModel,
+import json
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+from modules.melodi_accounting.config import AccountingConfig
+from modules.melodi_accounting.models.accounting_model import (
+    JournalEntryLineModel,
     JournalEntryModel,
-    JournalItemModel,
-    OperationCodeModel,
-    AccountingRuleModel,
-    FiscalYearModel,
-    FiscalYearStatus,
-    AccountingQueueModel,
-    AccountingQueueStatus,
-    AccountingEventRegistryModel,
-    TypeCompte,
-    SensEcriture,
 )
+from modules.melodi_accounting.repositories.accounting_repository import AccountingRepository
+
+
+DEFAULT_ACCOUNTS: list[dict[str, Any]] = [
+    {"code": "101", "name": "Capital social / Fonds associatifs", "account_type": "equity"},
+    {"code": "401", "name": "Fournisseurs", "account_type": "liability", "is_reconcilable": True},
+    {"code": "411", "name": "Clients & Membres", "account_type": "asset", "is_reconcilable": True},
+    {"code": "443", "name": "TVA facturée", "account_type": "liability"},
+    {"code": "445", "name": "TVA récupérable", "account_type": "asset"},
+    {"code": "521", "name": "Banques", "account_type": "asset"},
+    {"code": "571", "name": "Caisse", "account_type": "asset"},
+    {"code": "601", "name": "Achats de marchandises", "account_type": "expense"},
+    {"code": "624", "name": "Transports & frais généraux", "account_type": "expense"},
+    {"code": "701", "name": "Ventes de marchandises", "account_type": "income"},
+    {"code": "706", "name": "Prestations de services & Cotisations", "account_type": "income"},
+]
+
+DEFAULT_JOURNALS: list[dict[str, str]] = [
+    {"code": "VT", "name": "Journal des Ventes", "journal_type": "sale"},
+    {"code": "AC", "name": "Journal des Achats", "journal_type": "purchase"},
+    {"code": "BQ", "name": "Journal de Banque", "journal_type": "bank"},
+    {"code": "CA", "name": "Journal de Caisse", "journal_type": "cash"},
+    {"code": "OD", "name": "Opérations Diverses", "journal_type": "misc"},
+]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class AccountingError(Exception):
+    status_code = 400
+    code = "ACCOUNTING_ERROR"
+
+    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None, details: dict | None = None):
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+        if status_code:
+            self.status_code = status_code
+        self.details = details or {}
+
+
+class AccountingValidationError(AccountingError):
+    status_code = 400
+    code = "VALIDATION_FAILED"
+
+
+class AccountingNotFoundError(AccountingError):
+    status_code = 404
+    code = "NOT_FOUND"
+
+
+class AccountingStateError(AccountingError):
+    status_code = 409
+    code = "INVALID_STATE"
+
+
+class AccountingVetoError(AccountingError):
+    status_code = 409
+    code = "DELETE_RESTRICTED"
 
 
 class AccountingService:
+    def __init__(self, module: Any) -> None:
+        self.module = module
+        self.repo = AccountingRepository(module)
 
-    @staticmethod
-    async def seed_default_charts(session: AsyncSession):
-        """Initialise les plans comptables par défaut et les classes de comptes."""
-        # 1. Chart of Accounts
-        stmt = select(ChartOfAccountsModel).where(ChartOfAccountsModel.id == "SYSCOHADA_2026")
-        res = await session.execute(stmt)
-        syscohada = res.scalar_one_or_none()
+    async def _emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        try:
+            await self.module.notify_event_listener(event_name, payload)
+        except Exception:
+            pass
+        event_bus = getattr(getattr(self.module, "app", None), "event_bus", None)
+        if event_bus and hasattr(event_bus, "publish"):
+            try:
+                await event_bus.publish(self.module.dirname, event_name, payload)
+            except Exception:
+                pass
 
-        if not syscohada:
-            syscohada = ChartOfAccountsModel(
-                id="SYSCOHADA_2026",
-                name="Plan Comptable SYSCOHADA Révisé 2026",
-                is_active=True,
-                is_headquarters=False
-            )
-            session.add(syscohada)
+    async def _run_before_delete(self, hook_name: str, entity: Any, entity_id: str, session: Any) -> None:
+        payload = {"entity": entity, "entity_id": entity_id, "session": session, "allowed": True, "reason": None}
+        result = await self.module.execute_filter(hook_name, payload)
+        if isinstance(result, dict) and result.get("allowed", True) is False:
+            raise AccountingVetoError(result.get("reason") or "Suppression refusée par un module dépendant.")
 
-        stmt_hq = select(ChartOfAccountsModel).where(ChartOfAccountsModel.id == "IFRS_HQ")
-        res_hq = await session.execute(stmt_hq)
-        ifrs_hq = res_hq.scalar_one_or_none()
+    def _dec(self, value: Any, default: str = "0") -> Decimal:
+        try:
+            return Decimal(str(default if value in (None, "") else value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except (InvalidOperation, TypeError, ValueError):
+            raise AccountingValidationError(f"Montant invalide : {value}")
 
-        if not ifrs_hq:
-            ifrs_hq = ChartOfAccountsModel(
-                id="IFRS_HQ",
-                name="Plan Comptable International Siège (IFRS)",
-                is_active=True,
-                is_headquarters=True
-            )
-            session.add(ifrs_hq)
+    async def get_stats(self, *, source_module: str | None = None) -> dict[str, Any]:
+        return await self.repo.get_stats(source_module=source_module)
 
-        await session.flush()
+    # ─── Accounts ──────────────────────────────────────────────────────────────
 
-        # 2. Zones
-        zones_data = [
-            ("CEMAC", "Zone Afrique Centrale (CEMAC)", "SYSCOHADA_2026"),
-            ("UEMOA", "Zone Afrique de l'Ouest (UEMOA)", "SYSCOHADA_2026"),
-            ("HQ_ZONE", "Zone Siège International", "IFRS_HQ"),
-        ]
-        for z_code, z_name, z_chart in zones_data:
-            stmt_z = select(ZoneModel).where(ZoneModel.code == z_code)
-            res_z = await session.execute(stmt_z)
-            if not res_z.scalar_one_or_none():
-                session.add(ZoneModel(code=z_code, name=z_name, chart_id=z_chart))
+    async def list_accounts(self, *, account_type: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
+        return [a.to_dict() for a in await self.repo.list_accounts(account_type=account_type, active_only=active_only)]
 
-        # 3. Account Classes for SYSCOHADA
-        syscohada_classes = [
-            ("1", "Comptes de ressources durables", 100),
-            ("2", "Comptes d'actif immobilisé", 200),
-            ("3", "Comptes de stocks", 300),
-            ("4", "Comptes de tiers", 400),
-            ("5", "Comptes de trésorerie", 500),
-            ("6", "Comptes de charges", 600),
-            ("7", "Comptes de produits", 700),
-        ]
-        for c_code, c_name, c_order in syscohada_classes:
-            stmt_c = select(AccountClassModel).where(
-                AccountClassModel.code == c_code,
-                AccountClassModel.chart_id == "SYSCOHADA_2026"
-            )
-            res_c = await session.execute(stmt_c)
-            if not res_c.scalar_one_or_none():
-                session.add(AccountClassModel(code=c_code, chart_id="SYSCOHADA_2026", name=c_name, order=c_order))
+    async def create_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        code = str(payload.get("code") or "").strip().upper()
+        name = str(payload.get("name") or "").strip()
+        if not code or not name:
+            raise AccountingValidationError("Les champs 'code' et 'name' sont requis.")
+        atype = str(payload.get("account_type") or "asset").strip().lower()
+        if atype not in AccountingConfig.VALID_ACCOUNT_TYPES:
+            raise AccountingValidationError(f"account_type invalide ({AccountingConfig.VALID_ACCOUNT_TYPES}).")
+        if await self.repo.get_account_by_code(code):
+            raise AccountingStateError(f"Un compte avec le code {code} existe déjà.")
 
-        # Account Classes for IFRS_HQ
-        ifrs_classes = [
-            ("1", "Assets (Non-Current & Current)", 100),
-            ("2", "Liabilities", 200),
-            ("3", "Equity", 300),
-            ("4", "Revenue & Income", 400),
-            ("5", "Expenses", 500),
-        ]
-        for c_code, c_name, c_order in ifrs_classes:
-            stmt_c = select(AccountClassModel).where(
-                AccountClassModel.code == c_code,
-                AccountClassModel.chart_id == "IFRS_HQ"
-            )
-            res_c = await session.execute(stmt_c)
-            if not res_c.scalar_one_or_none():
-                session.add(AccountClassModel(code=c_code, chart_id="IFRS_HQ", name=c_name, order=c_order))
-
-        await session.flush()
-
-        # 4. Standard Accounts for SYSCOHADA_2026
-        accounts_data = [
-            ("101000", "SYSCOHADA_2026", "Capital social", TypeCompte.PASSIF, 101, False, "1"),
-            ("131000", "SYSCOHADA_2026", "Résultat net de l'exercice", TypeCompte.PASSIF, 131, True, "1"),
-            ("211000", "SYSCOHADA_2026", "Bâtiments et installations", TypeCompte.ACTIF, 211, False, "2"),
-            ("311000", "SYSCOHADA_2026", "Marchandises en stock", TypeCompte.ACTIF, 311, False, "3"),
-            ("401100", "SYSCOHADA_2026", "Fournisseurs locaux", TypeCompte.PASSIF, 401, False, "4"),
-            ("411100", "SYSCOHADA_2026", "Clients ordinaires", TypeCompte.ACTIF, 411, False, "4"),
-            ("521100", "SYSCOHADA_2026", "Banques locales", TypeCompte.ACTIF, 521, False, "5"),
-            ("571100", "SYSCOHADA_2026", "Caisse principale", TypeCompte.ACTIF, 571, False, "5"),
-            ("601100", "SYSCOHADA_2026", "Achats de marchandises", TypeCompte.ACTIF, 601, False, "6"),
-            ("701100", "SYSCOHADA_2026", "Ventes de marchandises", TypeCompte.PASSIF, 701, False, "7"),
-        ]
-        for acc_code, acc_chart, acc_name, acc_type, acc_order, acc_res, acc_class in accounts_data:
-            stmt_a = select(AccountModel).where(
-                AccountModel.code == acc_code,
-                AccountModel.chart_id == acc_chart
-            )
-            res_a = await session.execute(stmt_a)
-            if not res_a.scalar_one_or_none():
-                session.add(AccountModel(
-                    code=acc_code,
-                    chart_id=acc_chart,
-                    name=acc_name,
-                    type_compte=acc_type,
-                    order=acc_order,
-                    is_result_account=acc_res,
-                    class_code=acc_class
-                ))
-
-        # Default OpCodes
-        opcodes_data = [
-            ("POS_CASH_SALE", "POS", "Vente directe au comptoir par caisse"),
-            ("TREASURY_TRANSFER", "TREASURY", "Transfert ou virement inter-caisses"),
-            ("PAYROLL_SALARY", "PAYROLL", "Comptabilisation de la paie du personnel"),
-        ]
-        for op_code, op_owner, op_desc in opcodes_data:
-            stmt_o = select(OperationCodeModel).where(OperationCodeModel.code == op_code)
-            res_o = await session.execute(stmt_o)
-            if not res_o.scalar_one_or_none():
-                session.add(OperationCodeModel(code=op_code, module_owner=op_owner, description=op_desc))
-
-        await session.flush()
-
-        # Default Rules for POS_CASH_SALE under SYSCOHADA_2026
-        rules_data = [
-            ("POS_CASH_SALE", "SYSCOHADA_2026", SensEcriture.DEBIT, "571100"),
-            ("POS_CASH_SALE", "SYSCOHADA_2026", SensEcriture.CREDIT, "701100"),
-        ]
-        for r_op, r_chart, r_sens, r_acc in rules_data:
-            stmt_r = select(AccountingRuleModel).where(
-                AccountingRuleModel.opcode == r_op,
-                AccountingRuleModel.chart_id == r_chart,
-                AccountingRuleModel.sens == r_sens,
-                AccountingRuleModel.account_code == r_acc
-            )
-            res_r = await session.execute(stmt_r)
-            if not res_r.scalar_one_or_none():
-                session.add(AccountingRuleModel(
-                    opcode=r_op,
-                    chart_id=r_chart,
-                    sens=r_sens,
-                    account_code=r_acc
-                ))
-
-        await session.commit()
-
-    @staticmethod
-    async def get_all_charts(session: AsyncSession) -> List[ChartOfAccountsModel]:
-        stmt = select(ChartOfAccountsModel).order_by(ChartOfAccountsModel.id)
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def create_chart_of_accounts(session: AsyncSession, chart_id: str, name: str) -> ChartOfAccountsModel:
-        chart = ChartOfAccountsModel(
-            id=chart_id.strip(),
-            name=name.strip(),
-            is_active=True
-        )
-        session.add(chart)
-        await session.commit()
-        return chart
-
-    @staticmethod
-    async def create_zone(session: AsyncSession, code: str, name: str, chart_id: str) -> ZoneModel:
-        zone = ZoneModel(
-            code=code.strip(),
-            name=name.strip(),
-            chart_id=chart_id.strip()
-        )
-        session.add(zone)
-        await session.commit()
-    @staticmethod
-    async def get_account_classes(session: AsyncSession, chart_id: str) -> List[AccountClassModel]:
-        stmt = select(AccountClassModel).where(AccountClassModel.chart_id == chart_id).order_by(AccountClassModel.order, AccountClassModel.code)
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def create_account_class(session: AsyncSession, chart_id: str, code: str, name: str, order: int) -> AccountClassModel:
-        acc_class = AccountClassModel(
-            chart_id=chart_id.strip(),
-            code=code.strip(),
-            name=name.strip(),
-            order=int(order)
-        )
-        session.add(acc_class)
-        await session.commit()
-        return acc_class
-
-    @staticmethod
-    async def link_country_to_zone(session: AsyncSession, country_code_iso: str, zone_code: str) -> bool:
-        from modules.melodi_geo.models.geo_model import CountryModel
-        country = await session.get(CountryModel, country_code_iso)
-        if not country:
-            raise ValueError(f"Pays avec le code ISO '{country_code_iso}' introuvable")
-
-        country.zone_code = zone_code
-        await session.commit()
-        return True
-
-    @staticmethod
-    async def get_headquarters_chart_id(session: AsyncSession) -> str:
-        from modules.melodi_branches.models.branch_model import BranchModel, BranchCategoryModel, BranchCategoryRelModel
-        from modules.melodi_geo.models.geo_model import CountryModel, CityModel, RegionModel
-
-        # Chercher l'agence principale / siège
-        stmt_hq = (
-            select(BranchModel)
-            .join(BranchCategoryRelModel, BranchModel.branch_id == BranchCategoryRelModel.branch_id)
-            .join(BranchCategoryModel, BranchCategoryRelModel.branch_category_id == BranchCategoryModel.branch_category_id)
-            .where(or_(
-                func.lower(BranchCategoryModel.slug).in_(["hq", "headquarters", "siege", "head-office"]),
-                func.lower(BranchCategoryModel.name).like("%siège%"),
-                func.lower(BranchCategoryModel.name).like("%hq%")
-            ))
-        )
-        res_hq = await session.execute(stmt_hq)
-        hq_branch = res_hq.scalars().first()
-
-        # Fallback si pas de catégorie siège explicite : première agence
-        if not hq_branch:
-            stmt_first = select(BranchModel).order_by(BranchModel.created_at.asc())
-            res_first = await session.execute(stmt_first)
-            hq_branch = res_first.scalars().first()
-
-        if hq_branch:
-            # Récupération du plan comptable de cette agence via sa zone
-            if hq_branch.city_id:
-                city = await session.get(CityModel, hq_branch.city_id)
-                if city and city.region:
-                    region = await session.get(RegionModel, city.region_id)
-                    if region and region.country_id:
-                        country = await session.get(CountryModel, region.country_id)
-                        if country and country.zone and country.zone.chart_id:
-                            return country.zone.chart_id
-
-            if hq_branch.country:
-                stmt_country = select(CountryModel).where(or_(
-                    func.lower(CountryModel.code_iso) == hq_branch.country.lower(),
-                    func.lower(CountryModel.name) == hq_branch.country.lower()
-                ))
-                res_c = await session.execute(stmt_country)
-                country = res_c.scalar_one_or_none()
-                if country and country.zone and country.zone.chart_id:
-                    return country.zone.chart_id
-
-        return "SYSCOHADA_2026"
-
-    @staticmethod
-    async def get_all_accounts(
-        session: AsyncSession,
-        chart_id: Optional[str] = None,
-        class_code: Optional[str] = None,
-        type_compte: Optional[str] = None,
-        search: Optional[str] = None
-    ) -> List[AccountModel]:
-        stmt = select(AccountModel).order_by(AccountModel.order, AccountModel.code)
-        if chart_id:
-            stmt = stmt.where(AccountModel.chart_id == chart_id)
-        if class_code:
-            stmt = stmt.where(AccountModel.class_code == class_code)
-        if type_compte:
-            stmt = stmt.where(AccountModel.type_compte == type_compte)
-        if search:
-            s = f"%{search.strip().lower()}%"
-            stmt = stmt.where(or_(func.lower(AccountModel.name).like(s), func.lower(AccountModel.code).like(s)))
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def create_account(session: AsyncSession, data: dict) -> AccountModel:
-        code = str(data.get("code")).strip()
-        chart_id = str(data.get("chart_id")).strip()
-        name = str(data.get("name")).strip()
-        type_compte = TypeCompte(data.get("type_compte"))
-        order = int(data.get("order") or code[:3] or 100)
-        is_result_account = bool(data.get("is_result_account", False))
-        class_code = str(data.get("class_code") or code[0]).strip()
-        hq_account_code = data.get("hq_account_code") or None
-
-        account = AccountModel(
-            code=code,
-            chart_id=chart_id,
-            name=name,
-            type_compte=type_compte,
-            order=order,
-            is_result_account=is_result_account,
-            class_code=class_code,
-            hq_account_code=hq_account_code
-        )
-        session.add(account)
-        await session.commit()
-        return account
-
-    @staticmethod
-    async def map_account_to_hq(session: AsyncSession, chart_id: str, account_code: str, hq_account_code: Optional[str]) -> bool:
-        stmt = select(AccountModel).where(
-            AccountModel.chart_id == chart_id,
-            AccountModel.code == account_code
-        )
-        res = await session.execute(stmt)
-        acc = res.scalar_one_or_none()
-        if not acc:
-            raise ValueError(f"Compte {account_code} introuvable dans le plan {chart_id}")
-
-        acc.hq_account_code = hq_account_code.strip() if hq_account_code else None
-        await session.commit()
-        return True
-
-    @staticmethod
-    async def register_opcode(session: AsyncSession, code: str, module_owner: str, description: str) -> OperationCodeModel:
-        stmt = select(OperationCodeModel).where(OperationCodeModel.code == code)
-        res = await session.execute(stmt)
-        opcode = res.scalar_one_or_none()
-        if not opcode:
-            opcode = OperationCodeModel(code=code, module_owner=module_owner, description=description)
-            session.add(opcode)
-            await session.commit()
-        return opcode
-
-    @staticmethod
-    async def create_accounting_rule(session: AsyncSession, opcode: str, chart_id: str, sens: str, account_code: str) -> AccountingRuleModel:
-        sens_enum = SensEcriture(sens)
-        rule = AccountingRuleModel(
-            opcode=opcode,
-            chart_id=chart_id,
-            sens=sens_enum,
-            account_code=account_code
-        )
-        session.add(rule)
-        await session.commit()
-        return rule
-
-    @staticmethod
-    async def get_or_create_fiscal_year_for_date(session: AsyncSession, op_date: date) -> FiscalYearModel:
-        """
-        Trouve l'exercice fiscal couvrant la date d'opération.
-        Vérifie qu'il est au statut OPEN.
-        S'il n'existe pas, en crée un automatiquement au statut OPEN.
-        Si l'exercice est CLOSING ou CLOSED, lève une exception.
-        """
-        stmt = select(FiscalYearModel).where(
-            FiscalYearModel.date_start <= op_date,
-            FiscalYearModel.date_end >= op_date
-        )
-        res = await session.execute(stmt)
-        fy = res.scalar_one_or_none()
-
-        if not fy:
-            year_val = op_date.year
-            fy_code = f"FY-{year_val}"
-            fy = FiscalYearModel(
-                code=fy_code,
-                date_start=date(year_val, 1, 1),
-                date_end=date(year_val, 12, 31),
-                status=FiscalYearStatus.OPEN
-            )
-            session.add(fy)
-            await session.flush()
-
-        if fy.status != FiscalYearStatus.OPEN and str(fy.status) != "OPEN":
-            raise ValueError(f"L'exercice fiscal '{fy.code}' pour la date {op_date} est clôturé ou en cours de clôture ({fy.status.value if hasattr(fy.status, 'value') else fy.status}). Aucune écriture n'est autorisée.")
-
-        return fy
-
-    @staticmethod
-    async def get_all_fiscal_years(session: AsyncSession) -> List[FiscalYearModel]:
-        stmt = select(FiscalYearModel).order_by(FiscalYearModel.date_start.desc())
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def create_fiscal_year(session: AsyncSession, code: str, date_start: date, date_end: date, company_id: Optional[str] = None) -> FiscalYearModel:
-        fy = FiscalYearModel(
-            code=code,
-            date_start=date_start,
-            date_end=date_end,
-            company_id=company_id,
-            status=FiscalYearStatus.OPEN
-        )
-        session.add(fy)
-        await session.commit()
-        return fy
-
-    @staticmethod
-    async def update_fiscal_year_status(session: AsyncSession, fy_id: int, status: str) -> FiscalYearModel:
-        fy = await session.get(FiscalYearModel, fy_id)
-        if not fy:
-            raise ValueError(f"Exercice fiscal {fy_id} introuvable")
-        fy.status = FiscalYearStatus(status)
-        await session.commit()
-        return fy
-
-    @staticmethod
-    async def post_journal_entry(
-        session: AsyncSession,
-        agency_id: str,
-        journal_code: str,
-        description: str,
-        items: List[dict],
-        entry_date: Optional[date] = None
-    ) -> JournalEntryModel:
-        """
-        Poste une pièce comptable en validant l'équilibre des débits et crédits,
-        l'ouverture de l'exercice fiscal correspondant, et la traçabilité rétrospective.
-        """
-        if not entry_date:
-            entry_date = date.today()
-
-        # Contrôle de l'exercice fiscal (doit être OPEN)
-        fy = await AccountingService.get_or_create_fiscal_year_for_date(session, entry_date)
-
-        total_debit = Decimal("0.00")
-        total_credit = Decimal("0.00")
-
-        item_models = []
-        for item in items:
-            deb = Decimal(str(item.get("debit", 0.0)))
-            cred = Decimal(str(item.get("credit", 0.0)))
-            rate = Decimal(str(item.get("exchange_rate", 1.0)))
-
-            total_debit += deb
-            total_credit += cred
-
-            hq_deb = deb * rate
-            hq_cred = cred * rate
-
-            item_models.append(JournalItemModel(
-                account_code=str(item.get("account_code")),
-                debit=float(deb),
-                credit=float(cred),
-                local_currency=str(item.get("local_currency", "XAF")),
-                hq_debit=float(hq_deb),
-                hq_credit=float(hq_cred),
-                exchange_rate=float(rate),
-                label=item.get("label") or description
-            ))
-
-        if abs(total_debit - total_credit) > Decimal("0.01"):
-            raise ValueError(f"Écriture déséquilibrée : Total Débit ({total_debit}) != Total Crédit ({total_credit})")
-
-        # Numéro de pièce unique
-        num_stmt = select(func.coalesce(func.max(JournalEntryModel.id), 0))
-        count_res = await session.execute(num_stmt)
-        count_val = (count_res.scalar() or 0) + 1
-        entry_number = f"ECR-{entry_date.strftime('%Y%m')}-{count_val:05d}"
-
-
-        entry = JournalEntryModel(
-            entry_number=entry_number,
-            date=entry_date,
-            created_at=date.today(),
-            journal_code=journal_code,
-            description=description,
-            agency_id=agency_id,
-            fiscal_year_id=fy.id,
-            items=item_models
-        )
-        session.add(entry)
-        await session.commit()
-        return entry
-
-    @staticmethod
-    async def post_opcode_operation(
-        session: AsyncSession,
-        opcode: str,
-        agency_id: str,
-        chart_id: str,
-        amount: float,
-        description: str,
-        journal_code: str = "VT",
-        local_currency: str = "XAF",
-        exchange_rate: float = 1.0,
-        label: Optional[str] = None,
-        entry_date: Optional[date] = None
-    ) -> JournalEntryModel:
-        """
-        Transforme un OperationCode (OpCode) en pièce comptable selon les règles enregistrées pour un chart_id.
-        Supporte les opérations rétrospectives via entry_date.
-        """
-        stmt = select(AccountingRuleModel).where(
-            AccountingRuleModel.opcode == opcode,
-            AccountingRuleModel.chart_id == chart_id
-        )
-        res = await session.execute(stmt)
-        rules = list(res.scalars().all())
-
-        if not rules:
-            raise ValueError(f"Aucune règle comptable configurée pour l'OpCode '{opcode}' sur le plan '{chart_id}'")
-
-        items = []
-        for rule in rules:
-            is_debit = (rule.sens == SensEcriture.DEBIT or str(rule.sens) == "DEBIT")
-            items.append({
-                "account_code": rule.account_code,
-                "debit": amount if is_debit else 0.0,
-                "credit": 0.0 if is_debit else amount,
-                "local_currency": local_currency,
-                "exchange_rate": exchange_rate,
-                "label": label or description
-            })
-
-        return await AccountingService.post_journal_entry(
-            session=session,
-            agency_id=agency_id,
-            journal_code=journal_code,
-            description=description,
-            items=items,
-            entry_date=entry_date
-        )
-
-    @staticmethod
-    async def get_trial_balance(session: AsyncSession, chart_id: str = "SYSCOHADA_2026") -> List[dict]:
-        """
-        Génère la balance générale des comptes triée par le champ 'order'.
-        """
-        accounts = await AccountingService.get_all_accounts(session, chart_id=chart_id)
-        
-        balance_list = []
-        for acc in accounts:
-            stmt = select(
-                func.coalesce(func.sum(JournalItemModel.debit), 0.0).label("sum_debit"),
-                func.coalesce(func.sum(JournalItemModel.credit), 0.0).label("sum_credit")
-            ).where(JournalItemModel.account_code == acc.code)
-            
-            res = await session.execute(stmt)
-            row = res.first()
-            sum_debit = float(row.sum_debit) if row else 0.0
-            sum_credit = float(row.sum_credit) if row else 0.0
-
-            sold_debit = sum_debit - sum_credit if sum_debit >= sum_credit else 0.0
-            sold_credit = sum_credit - sum_debit if sum_credit > sum_debit else 0.0
-
-            balance_list.append({
-                "account_code": acc.code,
-                "account_name": acc.name,
-                "class_code": acc.class_code,
-                "type_compte": acc.type_compte.value if hasattr(acc.type_compte, "value") else str(acc.type_compte),
-                "order": acc.order,
-                "is_result_account": acc.is_result_account,
-                "total_debit": sum_debit,
-                "total_credit": sum_credit,
-                "sold_debit": sold_debit,
-                "sold_credit": sold_credit,
-            })
-
-        return balance_list
-
-    @staticmethod
-    async def get_consolidated_balance(session: AsyncSession) -> dict:
-        """
-        Génère la balance consolidée au niveau du Siège (HQ).
-        Regroupe les données de tous les plans comptables locaux via le mapping hq_account_code.
-        Pour le plan Siège lui-même, hq_account_code est son propre code de compte.
-        """
-        hq_chart_id = await AccountingService.get_headquarters_chart_id(session)
-        hq_accounts = await AccountingService.get_all_accounts(session, chart_id=hq_chart_id)
-
-        # Structure de données pour stocker la consolidation par compte Siège
-        consolidated_map = {}
-        for hq_acc in hq_accounts:
-            consolidated_map[hq_acc.code] = {
-                "account_code": hq_acc.code,
-                "account_name": hq_acc.name,
-                "class_code": hq_acc.class_code,
-                "type_compte": hq_acc.type_compte.value if hasattr(hq_acc.type_compte, "value") else str(hq_acc.type_compte),
-                "order": hq_acc.order,
-                "total_debit": 0.0,
-                "total_credit": 0.0,
-                "mapped_local_accounts": []
+        created = await self.repo.create_account(
+            {
+                "id": f"acc_{uuid.uuid4().hex[:12]}",
+                "code": code,
+                "name": name,
+                "account_type": atype,
+                "parent_id": str(payload.get("parent_id") or "").strip() or None,
+                "is_reconcilable": bool(payload.get("is_reconcilable", False)),
+                "is_active": bool(payload.get("is_active", True)),
+                "source_module": str(payload.get("source_module") or AccountingConfig.DEFAULT_SOURCE_MODULE).strip(),
+                "source_reference": str(payload.get("source_reference") or "").strip() or None,
             }
+        )
+        return created.to_dict()
 
-        # Récupération de tous les comptes de tous les plans
-        all_accounts = await AccountingService.get_all_accounts(session)
+    async def delete_account(self, account_id: str) -> dict[str, Any]:
+        aid = str(account_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entity = await self.repo.get_account(aid, session=session)
+                if not entity:
+                    raise AccountingNotFoundError(f"Compte introuvable : {aid}")
+                if await self.repo.count_account_lines(aid, session) > 0:
+                    raise AccountingStateError("Impossible de supprimer un compte utilisé dans des écritures.")
+                await self._run_before_delete("accounting_account.before_delete", entity, aid, session)
+                await self.repo.delete_account(aid, session=session)
+        return {"id": aid, "deleted": True}
 
-        for acc in all_accounts:
-            # Détermination du code compte Siège cible (auto-mapping si plan Siège ou si hq_account_code défini)
-            target_hq_code = None
-            if acc.chart_id == hq_chart_id:
-                target_hq_code = acc.code
-            elif acc.hq_account_code:
-                target_hq_code = acc.hq_account_code
+    # ─── Journals ──────────────────────────────────────────────────────────────
 
-            # Somme des mouvements du compte local
-            stmt = select(
-                func.coalesce(func.sum(JournalItemModel.debit), 0.0).label("sum_debit"),
-                func.coalesce(func.sum(JournalItemModel.credit), 0.0).label("sum_credit")
-            ).where(JournalItemModel.account_code == acc.code)
-            
-            res = await session.execute(stmt)
-            row = res.first()
-            sum_deb = float(row.sum_debit) if row else 0.0
-            sum_cred = float(row.sum_credit) if row else 0.0
+    async def list_journals(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        return [j.to_dict() for j in await self.repo.list_journals(active_only=active_only)]
 
-            if target_hq_code and target_hq_code in consolidated_map:
-                consolidated_map[target_hq_code]["total_debit"] += sum_deb
-                consolidated_map[target_hq_code]["total_credit"] += sum_cred
-                if sum_deb > 0 or sum_cred > 0:
-                    consolidated_map[target_hq_code]["mapped_local_accounts"].append({
-                        "chart_id": acc.chart_id,
-                        "code": acc.code,
-                        "name": acc.name,
-                        "debit": sum_deb,
-                        "credit": sum_cred
-                    })
+    async def create_journal(self, payload: dict[str, Any]) -> dict[str, Any]:
+        code = str(payload.get("code") or "").strip().upper()
+        name = str(payload.get("name") or "").strip()
+        if not code or not name:
+            raise AccountingValidationError("Les champs 'code' et 'name' sont requis.")
+        jtype = str(payload.get("journal_type") or "misc").strip().lower()
+        if jtype not in AccountingConfig.VALID_JOURNAL_TYPES:
+            raise AccountingValidationError(f"journal_type invalide ({AccountingConfig.VALID_JOURNAL_TYPES}).")
+        if await self.repo.get_journal_by_code(code):
+            raise AccountingStateError(f"Un journal avec le code {code} existe déjà.")
 
-        consolidated_list = []
-        tot_debit = 0.0
-        tot_credit = 0.0
+        created = await self.repo.create_journal(
+            {
+                "id": f"acj_{uuid.uuid4().hex[:12]}",
+                "code": code,
+                "name": name,
+                "journal_type": jtype,
+                "is_active": bool(payload.get("is_active", True)),
+                "source_module": str(payload.get("source_module") or AccountingConfig.DEFAULT_SOURCE_MODULE).strip(),
+                "source_reference": str(payload.get("source_reference") or "").strip() or None,
+            }
+        )
+        return created.to_dict()
 
-        for hq_code, item in sorted(consolidated_map.items(), key=lambda x: (x[1]["order"], x[1]["account_code"])):
-            sum_debit = item["total_debit"]
-            sum_credit = item["total_credit"]
-            sold_debit = sum_debit - sum_credit if sum_debit >= sum_credit else 0.0
-            sold_credit = sum_credit - sum_debit if sum_credit > sum_debit else 0.0
+    async def delete_journal(self, journal_id: str) -> dict[str, Any]:
+        jid = str(journal_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entity = await self.repo.get_journal(jid, session=session)
+                if not entity:
+                    raise AccountingNotFoundError(f"Journal introuvable : {jid}")
+                if await self.repo.count_journal_entries(jid, session) > 0:
+                    raise AccountingStateError("Impossible de supprimer un journal contenant des écritures.")
+                await self._run_before_delete("accounting_journal.before_delete", entity, jid, session)
+                await self.repo.delete_journal(jid, session=session)
+        return {"id": jid, "deleted": True}
 
-            item["sold_debit"] = sold_debit
-            item["sold_credit"] = sold_credit
-            consolidated_list.append(item)
+    # ─── Journal Entries (Double-Entry) ────────────────────────────────────────
 
-            tot_debit += sum_debit
-            tot_credit += sum_credit
+    async def list_entries(self, **kwargs: Any) -> dict[str, Any]:
+        items, total = await self.repo.list_entries(**kwargs)
+        return {"items": [e.to_dict() for e in items], "total": total}
 
-        tot_sold_debit = tot_debit - tot_credit if tot_debit >= tot_credit else 0.0
-        tot_sold_credit = tot_credit - tot_debit if tot_credit > tot_debit else 0.0
+    async def create_entry(self, payload: dict[str, Any], *, created_by: str | None = None) -> dict[str, Any]:
+        journal_ref = str(payload.get("journal_id") or payload.get("journal_code") or "").strip()
+        if not journal_ref:
+            raise AccountingValidationError("journal_id (ou journal_code) est requis.")
+        label = str(payload.get("label") or "").strip()
+        if not label:
+            raise AccountingValidationError("label est requis.")
+        raw_lines = payload.get("lines")
+        if not isinstance(raw_lines, list) or len(raw_lines) < 2:
+            raise AccountingValidationError("Une écriture comptable doit contenir au moins 2 lignes.")
 
+        auto_post = bool(payload.get("auto_post", False))
+        metadata = payload.get("metadata")
+
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                journal = await self.repo.get_journal(journal_ref, session=session) or await self.repo.get_journal_by_code(
+                    journal_ref, session=session
+                )
+                if not journal:
+                    raise AccountingNotFoundError(f"Journal introuvable : {journal_ref}")
+
+                total_debit = Decimal("0.00")
+                total_credit = Decimal("0.00")
+                prepared_lines: list[dict[str, Any]] = []
+
+                for idx, ln in enumerate(raw_lines):
+                    if not isinstance(ln, dict):
+                        raise AccountingValidationError(f"Ligne #{idx + 1} invalide.")
+                    acc_ref = str(ln.get("account_id") or ln.get("account_code") or "").strip()
+                    if not acc_ref:
+                        raise AccountingValidationError(f"Ligne #{idx + 1} : account_id ou account_code requis.")
+                    account = await self.repo.get_account(acc_ref, session=session) or await self.repo.get_account_by_code(
+                        acc_ref, session=session
+                    )
+                    if not account:
+                        raise AccountingNotFoundError(f"Compte introuvable : {acc_ref}")
+
+                    debit = self._dec(ln.get("debit"), "0")
+                    credit = self._dec(ln.get("credit"), "0")
+                    if debit < 0 or credit < 0:
+                        raise AccountingValidationError("Les montants débit et crédit doivent être >= 0.")
+                    if debit == 0 and credit == 0:
+                        raise AccountingValidationError(f"Ligne #{idx + 1} : débit ou crédit doit être > 0.")
+                    if debit > 0 and credit > 0:
+                        raise AccountingValidationError(f"Ligne #{idx + 1} : une ligne ne peut avoir débit ET crédit > 0.")
+
+                    total_debit += debit
+                    total_credit += credit
+                    prepared_lines.append(
+                        {
+                            "id": f"ael_{uuid.uuid4().hex[:12]}",
+                            "account_id": account.id,
+                            "label": str(ln.get("label") or label).strip(),
+                            "partner_name": str(ln.get("partner_name") or "").strip() or None,
+                            "debit": debit,
+                            "credit": credit,
+                        }
+                    )
+
+                if auto_post and (total_debit <= 0 or total_debit != total_credit):
+                    raise AccountingValidationError(
+                        f"Écriture déséquilibrée : débit ({total_debit}) != crédit ({total_credit})."
+                    )
+
+                prefix = f"{journal.code}-{_utcnow().year}-"
+                seq = await self.repo.count_entries_by_prefix(prefix, session=session) + 1
+                ref = str(payload.get("reference") or "").strip().upper() or f"{prefix}{seq:05d}-{uuid.uuid4().hex[:4].upper()}"
+
+                entry_id = f"ace_{uuid.uuid4().hex[:12]}"
+                now = _utcnow()
+                entry = JournalEntryModel(
+                    id=entry_id,
+                    reference=ref,
+                    journal_id=journal.id,
+                    entry_date=now,
+                    label=label,
+                    status="posted" if auto_post else "draft",
+                    total_debit=total_debit,
+                    total_credit=total_credit,
+                    currency_code=str(payload.get("currency_code") or AccountingConfig.DEFAULT_CURRENCY).strip().upper(),
+                    branch_id=str(payload.get("branch_id") or "").strip() or None,
+                    invoice_id=str(payload.get("invoice_id") or "").strip() or None,
+                    payment_id=str(payload.get("payment_id") or "").strip() or None,
+                    source_module=str(payload.get("source_module") or AccountingConfig.DEFAULT_SOURCE_MODULE).strip(),
+                    source_entity_type=str(payload.get("source_entity_type") or "").strip() or None,
+                    source_entity_id=str(payload.get("source_entity_id") or "").strip() or None,
+                    source_reference=str(payload.get("source_reference") or "").strip() or None,
+                    source_url=str(payload.get("source_url") or "").strip() or None,
+                    metadata_json=json.dumps(metadata, ensure_ascii=False) if isinstance(metadata, (dict, list)) else None,
+                    created_by=str(created_by).strip() if created_by else None,
+                    posted_at=now if auto_post else None,
+                )
+                for pl in prepared_lines:
+                    entry.lines.append(JournalEntryLineModel(entry_id=entry_id, **pl))
+
+                session.add(entry)
+                await session.flush()
+                await session.refresh(entry)
+                result = entry.to_dict()
+
+        await self._emit_event("accounting.entry.created", result)
+        if auto_post:
+            await self._emit_event("accounting.entry.posted", result)
+        return result
+
+    async def post_entry(self, entry_id: str) -> dict[str, Any]:
+        eid = str(entry_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entry = await self.repo.get_entry(eid, session=session)
+                if not entry:
+                    raise AccountingNotFoundError(f"Écriture introuvable : {eid}")
+                if entry.status != "draft":
+                    raise AccountingStateError("Seule une écriture en brouillon peut être validée.")
+                td = Decimal(str(entry.total_debit or 0))
+                tc = Decimal(str(entry.total_credit or 0))
+                if td <= 0 or td != tc:
+                    raise AccountingValidationError(f"Écriture déséquilibrée : débit ({td}) != crédit ({tc}).")
+                entry.status = "posted"
+                entry.posted_at = _utcnow()
+                await session.flush()
+                result = entry.to_dict()
+
+        await self._emit_event("accounting.entry.posted", result)
+        return result
+
+    async def reverse_entry(self, entry_id: str, *, reason: str = "Contrepassation") -> dict[str, Any]:
+        eid = str(entry_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                orig = await self.repo.get_entry(eid, session=session)
+                if not orig:
+                    raise AccountingNotFoundError(f"Écriture introuvable : {eid}")
+                if orig.status != "posted":
+                    raise AccountingStateError("Seule une écriture validée peut être contrepassée.")
+
+                orig.status = "reversed"
+                rev_id = f"ace_{uuid.uuid4().hex[:12]}"
+                now = _utcnow()
+                rev = JournalEntryModel(
+                    id=rev_id,
+                    reference=f"REV-{orig.reference}-{uuid.uuid4().hex[:4].upper()}",
+                    journal_id=orig.journal_id,
+                    entry_date=now,
+                    label=f"{reason} : {orig.label}",
+                    status="posted",
+                    total_debit=orig.total_credit,
+                    total_credit=orig.total_debit,
+                    currency_code=orig.currency_code,
+                    branch_id=orig.branch_id,
+                    reversed_entry_id=orig.id,
+                    source_module=orig.source_module,
+                    source_entity_type=orig.source_entity_type,
+                    source_entity_id=orig.source_entity_id,
+                    source_reference=orig.reference,
+                    source_url=orig.source_url,
+                    posted_at=now,
+                )
+                for ln in orig.lines:
+                    rev.lines.append(
+                        JournalEntryLineModel(
+                            id=f"ael_{uuid.uuid4().hex[:12]}",
+                            entry_id=rev_id,
+                            account_id=ln.account_id,
+                            label=f"{reason} : {ln.label}",
+                            partner_name=ln.partner_name,
+                            debit=ln.credit,
+                            credit=ln.debit,
+                        )
+                    )
+                session.add(rev)
+                await session.flush()
+                await session.refresh(rev)
+                result = {"original": orig.to_dict(), "reversal": rev.to_dict()}
+
+        await self._emit_event("accounting.entry.reversed", result)
+        return result
+
+    async def delete_entry(self, entry_id: str) -> dict[str, Any]:
+        eid = str(entry_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entry = await self.repo.get_entry(eid, session=session)
+                if not entry:
+                    raise AccountingNotFoundError(f"Écriture introuvable : {eid}")
+                if entry.status != "draft":
+                    raise AccountingStateError("Seule une écriture en brouillon peut être supprimée (utilisez la contrepassation).")
+                await self._run_before_delete("accounting_entry.before_delete", entry, eid, session)
+                await self.repo.delete_entry(eid, session=session)
+        return {"id": eid, "deleted": True}
+
+    async def get_trial_balance(self, *, source_module: str | None = None) -> dict[str, Any]:
+        rows = await self.repo.get_trial_balance(source_module=source_module)
+        total_debit = round(sum(r["debit"] for r in rows), 2)
+        total_credit = round(sum(r["credit"] for r in rows), 2)
         return {
-            "hq_chart_id": hq_chart_id,
-            "consolidated_balance": consolidated_list,
-            "tot_debit": tot_debit,
-            "tot_credit": tot_credit,
-            "tot_sold_debit": tot_sold_debit,
-            "tot_sold_credit": tot_sold_credit,
+            "rows": rows,
+            "total_debit": total_debit,
+            "total_credit": total_credit,
+            "is_balanced": abs(total_debit - total_credit) < 0.005,
         }
 
-    # --- FILE D'ATTENTE & REGISTRE D'ÉVÉNEMENTS COMPTABLES ---
-
-    @staticmethod
-    async def register_accounting_event(
-        session: AsyncSession,
-        origin_module: str,
-        event_name: str,
-        opcode: str,
-        description: str
-    ) -> AccountingEventRegistryModel:
-        await AccountingService.register_opcode(session, code=opcode, module_owner=origin_module, description=description)
-
-        stmt = select(AccountingEventRegistryModel).where(
-            AccountingEventRegistryModel.origin_module == origin_module,
-            AccountingEventRegistryModel.event_name == event_name,
-            AccountingEventRegistryModel.opcode == opcode
-        )
-        res = await session.execute(stmt)
-        reg = res.scalar_one_or_none()
-        if not reg:
-            reg = AccountingEventRegistryModel(
-                origin_module=origin_module,
-                event_name=event_name,
-                opcode=opcode,
-                description=description,
-                is_active=True
-            )
-            session.add(reg)
-            await session.commit()
-        return reg
-
-    @staticmethod
-    async def get_registered_accounting_events(session: AsyncSession) -> List[AccountingEventRegistryModel]:
-        stmt = select(AccountingEventRegistryModel).where(AccountingEventRegistryModel.is_active == True)
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def enqueue_accounting_operation(
-        session: AsyncSession,
-        origin_module: str,
-        event_name: str,
-        opcode: str,
-        payload: dict,
-        agency_id: Optional[str] = None
-    ) -> AccountingQueueModel:
-        import json
-        payload_str = json.dumps(payload, default=str)
-        queue_item = AccountingQueueModel(
-            opcode=opcode,
-            origin_module=origin_module,
-            event_name=event_name,
-            payload=payload_str,
-            status=AccountingQueueStatus.PENDING,
-            attempts=0,
-            agency_id=agency_id or payload.get("agency_id")
-        )
-        session.add(queue_item)
-        await session.commit()
-        return queue_item
-
-    @staticmethod
-    async def process_queue_item(session: AsyncSession, queue_id: int, module_instance=None) -> AccountingQueueModel:
-        import json
-        stmt = select(AccountingQueueModel).where(AccountingQueueModel.id == queue_id)
-        res = await session.execute(stmt)
-        queue_item = res.scalar_one_or_none()
-        if not queue_item:
-            raise ValueError(f"Élément de file d'attente #{queue_id} introuvable")
-
-        payload_dict = {}
-        if queue_item.payload:
-            try:
-                payload_dict = json.loads(queue_item.payload)
-            except Exception:
-                payload_dict = {}
-
-        try:
-            opcode = queue_item.opcode
-            agency_id = queue_item.agency_id or payload_dict.get("agency_id")
-            chart_id = payload_dict.get("chart_id", "SYSCOHADA_2026")
-            amount = float(payload_dict.get("amount", 0.0))
-            description = payload_dict.get("description", f"Opération {opcode} via événement {queue_item.event_name}")
-            journal_code = payload_dict.get("journal_code", "VT")
-            local_currency = payload_dict.get("local_currency", "XAF")
-            exchange_rate = float(payload_dict.get("exchange_rate", 1.0))
-            label = payload_dict.get("label")
-            entry_date_raw = payload_dict.get("entry_date") or payload_dict.get("date")
-            entry_date = None
-            if entry_date_raw:
-                entry_date = datetime.strptime(str(entry_date_raw)[:10], "%Y-%m-%d").date()
-
-            if not agency_id:
-                raise ValueError("agency_id manquant dans les données de l'opération")
-            if amount <= 0:
-                raise ValueError(f"Montant invalide: {amount}")
-
-            entry = await AccountingService.post_opcode_operation(
-                session=session,
-                opcode=opcode,
-                agency_id=agency_id,
-                chart_id=chart_id,
-                amount=amount,
-                description=description,
-                journal_code=journal_code,
-                local_currency=local_currency,
-                exchange_rate=exchange_rate,
-                label=label,
-                entry_date=entry_date
-            )
-
-            queue_item.status = AccountingQueueStatus.PROCESSED
-            queue_item.journal_entry_id = entry.id
-            queue_item.processed_at = date.today()
-            queue_item.last_error = None
-            await session.commit()
-
-            if module_instance:
-                event_data = {
-                    "queue_id": queue_item.id,
-                    "status": "SUCCESS",
-                    "origin_module": queue_item.origin_module,
-                    "event_name": queue_item.event_name,
-                    "opcode": queue_item.opcode,
-                    "journal_entry_id": entry.id,
-                    "entry_number": entry.entry_number,
-                    "agency_id": entry.agency_id,
-                    "payload": payload_dict
-                }
-                await module_instance.notify_event_listener("journal_entry_created", event_data)
-
-        except Exception as e:
-            try:
-                await session.rollback()
-                stmt = select(AccountingQueueModel).where(AccountingQueueModel.id == queue_id)
-                res = await session.execute(stmt)
-                queue_item = res.scalar_one_or_none()
-                if queue_item:
-                    queue_item.status = AccountingQueueStatus.FAILED
-                    queue_item.attempts += 1
-                    queue_item.last_error = str(e)
-                    await session.commit()
-            except Exception as rollback_err:
-                print(f"Error during queue error handling: {rollback_err}")
-
-            if module_instance:
-                event_data = {
-                    "queue_id": queue_id,
-                    "status": "FAILED",
-                    "origin_module": queue_item.origin_module if queue_item else "UNKNOWN",
-                    "event_name": queue_item.event_name if queue_item else "UNKNOWN",
-                    "opcode": queue_item.opcode if queue_item else "UNKNOWN",
-                    "error_message": str(e),
-                    "payload": payload_dict
-                }
-                await module_instance.notify_event_listener("journal_entry_failed", event_data)
-
-
-        return queue_item
-
-    @staticmethod
-    async def get_queue_items(session: AsyncSession, status: Optional[str] = None, search: Optional[str] = None) -> List[AccountingQueueModel]:
-        stmt = select(AccountingQueueModel).order_by(AccountingQueueModel.id.desc())
-        if status and status.upper() in ["PENDING", "PROCESSED", "FAILED"]:
-            stmt = stmt.where(AccountingQueueModel.status == AccountingQueueStatus(status.upper()))
-        if search:
-            s = f"%{search.strip().lower()}%"
-            stmt = stmt.where(or_(
-                func.lower(AccountingQueueModel.opcode).like(s),
-                func.lower(AccountingQueueModel.origin_module).like(s),
-                func.lower(AccountingQueueModel.event_name).like(s),
-                func.lower(AccountingQueueModel.last_error).like(s),
-            ))
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
-
-    @staticmethod
-    async def retry_queue_item(session: AsyncSession, queue_id: int, module_instance=None) -> AccountingQueueModel:
-        return await AccountingService.process_queue_item(session, queue_id, module_instance)
-
-    @staticmethod
-    async def retry_all_failed_queue(session: AsyncSession, module_instance=None) -> int:
-        stmt = select(AccountingQueueModel).where(AccountingQueueModel.status == AccountingQueueStatus.FAILED)
-        res = await session.execute(stmt)
-        failed_items = list(res.scalars().all())
-        count = 0
-        for item in failed_items:
-            await AccountingService.process_queue_item(session, item.id, module_instance)
-            count += 1
-        return count
-
+    async def seed_defaults(self) -> dict[str, int]:
+        created = {"accounts": 0, "journals": 0}
+        for acc in DEFAULT_ACCOUNTS:
+            if not await self.repo.get_account_by_code(acc["code"]):
+                await self.create_account(acc)
+                created["accounts"] += 1
+        for j in DEFAULT_JOURNALS:
+            if not await self.repo.get_journal_by_code(j["code"]):
+                await self.create_journal(j)
+                created["journals"] += 1
+        return created

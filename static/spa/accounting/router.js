@@ -1,0 +1,2 @@
+import{MelodiRouter as n}from"/static/base/melodiJS/index.js";const a={template:"<div></div>"},o=new n({mode:"hash",routes:[{path:"/",name:"acc-root",component:a},{path:"/entries",name:"acc-entries",component:a},{path:"/accounts",name:"acc-accounts",component:a},{path:"/journals",name:"acc-journals",component:a},{path:"/balance",name:"acc-balance",component:a},{path:"*",name:"acc-fallback",component:a}]});export{o as router};
+//# sourceMappingURL=router.js.map
