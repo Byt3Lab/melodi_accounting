@@ -30,7 +30,22 @@ class AccountingModule(ApplicationModule):
             JournalEntryModel,
         )
 
-        await self.app.db.create_all([AccountModel, AccountingJournalModel, JournalEntryModel, JournalEntryLineModel])
+        await self.app.db.create_all([AccountModel, AccountingJournalModel])
+        if getattr(self.app, "db", None) is not None and self.app.db.is_postgresql():
+            import importlib
+            from core.db.partitioning import ensure_partitioned_table_pg
+            from modules.melodi_accounting.config import AccountingTables
+            mig_mod = importlib.import_module("modules.melodi_accounting.migrations.001_partition_entries")
+            async with self.app.db.get_session() as session:
+                await ensure_partitioned_table_pg(
+                    session,
+                    AccountingTables.ENTRIES,
+                    mig_mod.build_accounting_entries_pg_ddl(),
+                    index_sqls=mig_mod.ACCOUNTING_ENTRIES_PG_INDEXES,
+                    drop_incoming_fks=True,
+                )
+                await session.commit()
+        await self.app.db.create_all([JournalEntryModel, JournalEntryLineModel])
 
     def _register_actions(self) -> None:
         self.add_action("accounting.accounts.list", self.action_list_accounts)
@@ -155,6 +170,21 @@ class AccountingModule(ApplicationModule):
         self._register_actions()
         self._register_routes()
         self._register_navigation()
+
+        try:
+            from modules.melodi_accounting.config import AccountingTables
+            self.register_partitioned_table(
+                table_name=AccountingTables.ENTRIES,
+                column="entry_date",
+                interval="yearly",
+                precreate=2,
+                create_default=True,
+                retention_periods=None,
+                retention_action="detach",
+                description="Écritures comptables par exercice annuel (conservation légale)",
+            )
+        except Exception:
+            pass
 
         await self.integration_with_module("melodi_branches", self._integrate_with_branches)
         await self.integration_with_module("melodi_invoicing", self._integrate_with_invoicing)

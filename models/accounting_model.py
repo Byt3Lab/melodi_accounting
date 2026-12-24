@@ -125,6 +125,7 @@ class JournalEntryModel(BaseModel):
 
     lines = relationship(
         "JournalEntryLineModel",
+        primaryjoin="JournalEntryModel.id == foreign(JournalEntryLineModel.entry_id)",
         back_populates="entry",
         cascade="all, delete-orphan",
         lazy="selectin",
@@ -169,14 +170,18 @@ class JournalEntryLineModel(BaseModel):
     )
 
     id = Column(String(40), primary_key=True)
-    entry_id = Column(String(40), ForeignKey(f"{AccountingTables.ENTRIES}.id", ondelete="CASCADE"), nullable=False)
+    entry_id = Column(String(40), nullable=False)
     account_id = Column(String(40), ForeignKey(f"{AccountingTables.ACCOUNTS}.id", ondelete="RESTRICT"), nullable=False)
     label = Column(String(255), nullable=False)
     partner_name = Column(String(160), nullable=True)
     debit = Column(Numeric(18, 2), nullable=False, default=Decimal("0.00"))
     credit = Column(Numeric(18, 2), nullable=False, default=Decimal("0.00"))
 
-    entry = relationship("JournalEntryModel", back_populates="lines")
+    entry = relationship(
+        "JournalEntryModel",
+        primaryjoin="foreign(JournalEntryLineModel.entry_id) == JournalEntryModel.id",
+        back_populates="lines",
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
