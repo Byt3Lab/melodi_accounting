@@ -54,6 +54,12 @@ function bootAccountingSpa() {
         },
         accountForm: { code: '', name: '', account_type: 'asset' },
         journalForm: { code: '', name: '', journal_type: 'misc' },
+        accountsPage: 1,
+        accountsPerPage: 20,
+        journalsPage: 1,
+        journalsPerPage: 20,
+        balancePage: 1,
+        balancePerPage: 20,
       };
     },
     computed: {
@@ -71,6 +77,21 @@ function bootAccountingSpa() {
         const m: Record<string, any> = {};
         for (const j of store.state.journals) m[j.id] = j;
         return m;
+      },
+      pagedAccounts() {
+        const list = store.state.accounts || [];
+        return (window as any).melodi?.pagination?.slice(list, this.accountsPage, this.accountsPerPage)
+          ?? list.slice((this.accountsPage - 1) * this.accountsPerPage, this.accountsPage * this.accountsPerPage);
+      },
+      pagedJournals() {
+        const list = store.state.journals || [];
+        return (window as any).melodi?.pagination?.slice(list, this.journalsPage, this.journalsPerPage)
+          ?? list.slice((this.journalsPage - 1) * this.journalsPerPage, this.journalsPage * this.journalsPerPage);
+      },
+      pagedBalanceRows() {
+        const list = store.state.trialBalance?.rows || [];
+        return (window as any).melodi?.pagination?.slice(list, this.balancePage, this.balancePerPage)
+          ?? list.slice((this.balancePage - 1) * this.balancePerPage, this.balancePage * this.balancePerPage);
       },
     },
     methods: {
@@ -137,7 +158,37 @@ function bootAccountingSpa() {
       },
       onSourceFilterChange(e: any) {
         store.commit('SET_SOURCE_FILTER', e?.target?.value ?? '');
+        this.balancePage = 1;
         store.dispatch('fetchAll');
+      },
+      onEntriesPageChange(page: number) {
+        store.commit('SET_ENTRIES_PAGE', page);
+        store.dispatch('fetchEntries');
+      },
+      onEntriesPerPageChange(perPage: number) {
+        store.commit('SET_ENTRIES_PER_PAGE', perPage);
+        store.dispatch('fetchEntries');
+      },
+      onAccountsPageChange(page: number) {
+        this.accountsPage = page;
+      },
+      onAccountsPerPageChange(perPage: number) {
+        this.accountsPerPage = perPage;
+        this.accountsPage = 1;
+      },
+      onJournalsPageChange(page: number) {
+        this.journalsPage = page;
+      },
+      onJournalsPerPageChange(perPage: number) {
+        this.journalsPerPage = perPage;
+        this.journalsPage = 1;
+      },
+      onBalancePageChange(page: number) {
+        this.balancePage = page;
+      },
+      onBalancePerPageChange(perPage: number) {
+        this.balancePerPage = perPage;
+        this.balancePage = 1;
       },
       async submitEntry() {
         const ok = await store.dispatch('createEntry', {
@@ -337,6 +388,13 @@ function bootAccountingSpa() {
               </tbody>
             </table>
           </div>
+          <ds-pagination
+            :page="state.entriesPage"
+            :per-page="state.entriesPerPage"
+            :total="state.totalEntries"
+            @page-change="onEntriesPageChange($event.detail.page)"
+            @per-page-change="onEntriesPerPageChange($event.detail.perPage)"
+          ></ds-pagination>
         </div>
 
         <!-- Onglet Plan Comptable -->
@@ -356,7 +414,7 @@ function bootAccountingSpa() {
                 <tr v-if="!state.loading && state.accounts.length === 0">
                   <td colspan="5" class="text-center py-4">[[ i18n.empty_accounts ]]</td>
                 </tr>
-                <tr v-for="a in state.accounts" :key="a.id">
+                <tr v-for="a in pagedAccounts" :key="a.id">
                   <td><code>[[ a.code ]]</code></td>
                   <td>[[ a.name ]]</td>
                   <td>[[ a.account_type ]]</td>
@@ -366,6 +424,13 @@ function bootAccountingSpa() {
               </tbody>
             </table>
           </div>
+          <ds-pagination
+            :page="accountsPage"
+            :per-page="accountsPerPage"
+            :total="state.accounts.length"
+            @page-change="onAccountsPageChange($event.detail.page)"
+            @per-page-change="onAccountsPerPageChange($event.detail.perPage)"
+          ></ds-pagination>
         </div>
 
         <!-- Onglet Journaux -->
@@ -385,7 +450,7 @@ function bootAccountingSpa() {
                 <tr v-if="!state.loading && state.journals.length === 0">
                   <td colspan="5" class="text-center py-4">[[ i18n.empty_journals ]]</td>
                 </tr>
-                <tr v-for="j in state.journals" :key="j.id">
+                <tr v-for="j in pagedJournals" :key="j.id">
                   <td><code>[[ j.code ]]</code></td>
                   <td>[[ j.name ]]</td>
                   <td>[[ j.journal_type ]]</td>
@@ -395,6 +460,13 @@ function bootAccountingSpa() {
               </tbody>
             </table>
           </div>
+          <ds-pagination
+            :page="journalsPage"
+            :per-page="journalsPerPage"
+            :total="state.journals.length"
+            @page-change="onJournalsPageChange($event.detail.page)"
+            @per-page-change="onJournalsPerPageChange($event.detail.perPage)"
+          ></ds-pagination>
         </div>
 
         <!-- Onglet Balance Générale -->
@@ -426,7 +498,7 @@ function bootAccountingSpa() {
                 <tr v-if="!state.loading && state.trialBalance.rows.length === 0">
                   <td colspan="6" class="text-center py-4">[[ i18n.empty_balance ]]</td>
                 </tr>
-                <tr v-for="r in state.trialBalance.rows" :key="r.account_id">
+                <tr v-for="r in pagedBalanceRows" :key="r.account_id">
                   <td><code>[[ r.code ]]</code></td>
                   <td>[[ r.name ]]</td>
                   <td>[[ r.account_type ]]</td>
@@ -437,6 +509,13 @@ function bootAccountingSpa() {
               </tbody>
             </table>
           </div>
+          <ds-pagination
+            :page="balancePage"
+            :per-page="balancePerPage"
+            :total="state.trialBalance.rows.length"
+            @page-change="onBalancePageChange($event.detail.page)"
+            @per-page-change="onBalancePerPageChange($event.detail.perPage)"
+          ></ds-pagination>
         </div>
 
         <!-- Modale Nouvelle Écriture -->

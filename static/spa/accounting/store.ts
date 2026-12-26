@@ -28,6 +28,8 @@ export const store = new MelodiStore({
     journals: [] as any[],
     entries: [] as any[],
     totalEntries: 0,
+    entriesPage: 1,
+    entriesPerPage: 20,
     trialBalance: { rows: [] as any[], total_debit: 0, total_credit: 0, is_balanced: true },
     search: '',
     journalFilter: '',
@@ -61,7 +63,14 @@ export const store = new MelodiStore({
     },
     SET_ENTRIES(state, { items, total }: { items: any[]; total: number }) {
       state.entries = Array.isArray(items) ? items : [];
-      state.totalEntries = Number(total || state.entries.length);
+      state.totalEntries = Number(total ?? state.entries.length);
+    },
+    SET_ENTRIES_PAGE(state, page: number) {
+      state.entriesPage = Math.max(1, Number(page) || 1);
+    },
+    SET_ENTRIES_PER_PAGE(state, perPage: number) {
+      state.entriesPerPage = Math.max(1, Number(perPage) || 20);
+      state.entriesPage = 1;
     },
     SET_TRIAL_BALANCE(state, tb: any) {
       state.trialBalance = {
@@ -73,15 +82,19 @@ export const store = new MelodiStore({
     },
     SET_SEARCH(state, val: string) {
       state.search = val || '';
+      state.entriesPage = 1;
     },
     SET_JOURNAL_FILTER(state, val: string) {
       state.journalFilter = val || '';
+      state.entriesPage = 1;
     },
     SET_STATUS_FILTER(state, val: string) {
       state.statusFilter = val || '';
+      state.entriesPage = 1;
     },
     SET_SOURCE_FILTER(state, val: string) {
       state.sourceFilter = val || '';
+      state.entriesPage = 1;
     },
     SET_LOADING(state, flag: boolean) {
       state.loading = Boolean(flag);
@@ -104,7 +117,9 @@ export const store = new MelodiStore({
       commit('SET_LOADING', true);
       commit('SET_ERROR', null);
       try {
-        const params = new URLSearchParams({ limit: '200' });
+        const limit = state.entriesPerPage || 20;
+        const offset = Math.max(0, ((state.entriesPage || 1) - 1) * limit);
+        const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
         if (state.search.trim()) params.set('search', state.search.trim());
         if (state.journalFilter) params.set('journal_id', state.journalFilter);
         if (state.statusFilter) params.set('status', state.statusFilter);
@@ -130,6 +145,29 @@ export const store = new MelodiStore({
         commit('SET_TRIAL_BALANCE', unwrapData(tbRes, {}));
       } catch (err: any) {
         commit('SET_ERROR', extractError(err, 'Erreur lors du chargement de la comptabilité.'));
+      } finally {
+        commit('SET_LOADING', false);
+      }
+    },
+
+    async fetchEntries({ state, commit }: any) {
+      const api = (window as any).melodi?.api;
+      if (!api) return;
+      commit('SET_LOADING', true);
+      commit('SET_ERROR', null);
+      try {
+        const limit = state.entriesPerPage || 20;
+        const offset = Math.max(0, ((state.entriesPage || 1) - 1) * limit);
+        const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+        if (state.search.trim()) params.set('search', state.search.trim());
+        if (state.journalFilter) params.set('journal_id', state.journalFilter);
+        if (state.statusFilter) params.set('status', state.statusFilter);
+        if (state.sourceFilter.trim()) params.set('source_module', state.sourceFilter.trim());
+        const entRes = await api.get(`${API_BASE}/entries?${params.toString()}`, { notifyOnError: false });
+        const entItems = unwrapData(entRes, []);
+        commit('SET_ENTRIES', { items: entItems, total: entRes?.meta?.total ?? entItems.length });
+      } catch (err: any) {
+        commit('SET_ERROR', extractError(err, 'Erreur lors du chargement des écritures.'));
       } finally {
         commit('SET_LOADING', false);
       }
